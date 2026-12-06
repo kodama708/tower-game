@@ -26,17 +26,22 @@ const SETTINGS = {
   units: {
     //        HP   攻撃  間隔(秒) 届く距離(px)
     shogun: { hp: 200, atk: 18, cd: 1.0, range: 34 },
-    spear:  { hp: 60,  atk: 8,  cd: 0.8, range: 30 },
+    spear:  { hp: 60,  atk: 8,  cd: 0.8, range: 30, speed: 45, notice: 110, leash: 60 },
     archer: { hp: 30,  atk: 6,  cd: 1.3, range: 230 },
-    goblin: { hp: 30,  atk: 5,  cd: 1.0, range: 26, speed: 28 },
+    goblin: { hp: 30,  atk: 5,  cd: 1.0, range: 26, speed: 28, notice: 80 },
   },
+  // 槍兵：notice = 持ち場からこの距離以内のゴブリンに気づく、leash = 持ち場から離れてよい距離
+  // ゴブリン：notice = この距離以内の味方に向かっていく（いなければ左へ進む）
   goblinsOnDay: day => 3 + (day - 1) * 2, // その日に来るゴブリンの数
-  spawnInterval: day => Math.max(0.7, 2.2 - (day - 1) * 0.2), // ゴブリンが来る間隔（秒）
-  goblinHpRate: day => 1 + (day - 1) * 0.15,                 // 日ごとのゴブリンの HP の倍率
-  // 味方の配置（x は左からの位置）。F1 = 1階、F2 = 2階
+  spawnInterval: day => Math.max(0.7, 2.2 - (day - 1) * 0.15), // ゴブリンが来る間隔（秒）
+  goblinHpRate: day => 1 + (day - 1) * 0.1,                  // 日ごとのゴブリンの HP の倍率
+  // 味方の配置。x は左からの位置、d は奥行き（0 = 奥、1 = 手前）。F1 = 1階、F2 = 2階
+  // 槍兵が前で奥と手前を固め、弓兵が後ろから撃つ形
   layout: {
-    0: [ { type: 'archer', x: 70 }, { type: 'archer', x: 105 }, { type: 'spear', x: 160 }, { type: 'spear', x: 195 } ],
-    1: [ { type: 'shogun', x: 60 }, { type: 'archer', x: 115 }, { type: 'spear', x: 175 } ],
+    0: [ { type: 'archer', x: 70,  d: 0.3 }, { type: 'archer', x: 90, d: 0.8 },
+         { type: 'spear',  x: 175, d: 0.1 }, { type: 'spear',  x: 190, d: 0.9 } ],
+    1: [ { type: 'shogun', x: 55,  d: 0.5 }, { type: 'archer', x: 105, d: 0.2 },
+         { type: 'spear',  x: 175, d: 0.6 } ],
   },
 };
 
@@ -169,6 +174,10 @@ const FLOORS = [                     // 階の位置（F1 が下）
   { top: 300, h: 230, ground: 500, name: 'F1', bg: ['#4a5466', '#3c4454'], wall: '#2c3240' },
   { top: 66,  h: 230, ground: 266, name: 'F2', bg: ['#6a5c48', '#5a4e3c'], wall: '#3a3024' },
 ];
+// 床の奥行き（足元の y の範囲）
+const yTop = f => f.ground - 36, yBot = f => f.ground + 22;
+const depthToY = (f, d) => yTop(f) + (yBot(f) - yTop(f)) * d;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 let scale = 1;
 function resize() {
@@ -185,14 +194,15 @@ addEventListener('resize', resize); resize();
 let day = 1, units = [], arrows = [], popups = [];
 let toSpawn = 0, spawnTimer = 0, state = 'ready', speed = 1;
 
-function newUnit(type, team, floor, x) {
+function newUnit(type, team, floor, x, y) {
   const s = SETTINGS.units[type];
   const hp = type === 'goblin' ? Math.round(s.hp * SETTINGS.goblinHpRate(day)) : s.hp;
-  return { type, team, floor, x, hp, maxhp: hp, timer: Math.random() * 0.3, flash: 0, lunge: 0, alive: true };
+  return { type, team, floor, x, y, hx: x, hy: y, hp, maxhp: hp, timer: Math.random() * 0.3, flash: 0, lunge: 0, face: team === 'ally' ? 1 : -1, alive: true };
 }
+const randY = floor => depthToY(FLOORS[floor], 0.1 + Math.random() * 0.8);
 function setupDay() {
   units = []; arrows = []; popups = [];
-  for (const f in SETTINGS.layout) for (const u of SETTINGS.layout[f]) units.push(newUnit(u.type, 'ally', +f, u.x));
+  for (const f in SETTINGS.layout) for (const u of SETTINGS.layout[f]) units.push(newUnit(u.type, 'ally', +f, u.x, depthToY(FLOORS[+f], u.d)));
   toSpawn = SETTINGS.goblinsOnDay(day); spawnTimer = 0.5;
   state = 'ready';
 }
@@ -202,8 +212,7 @@ const goblinsLeft = () => toSpawn + units.filter(u => u.team === 'enemy' && u.al
 function hit(target, dmg) {
   if (!target.alive) return;
   target.hp -= dmg; target.flash = 0.12;
-  const f = FLOORS[target.floor];
-  popups.push({ x: target.x, y: f.ground - IMG[target.type].h * PX - 4, text: String(dmg), t: 0.8 });
+  popups.push({ x: target.x, y: target.y - IMG[target.type].h * PX - 4, text: String(dmg), t: 0.8 });
   if (target.hp <= 0) { target.hp = 0; target.alive = false; }
 }
 
@@ -213,44 +222,74 @@ function update(dt) {
   // ゴブリンが来る
   if (toSpawn > 0) {
     spawnTimer -= dt;
-    if (spawnTimer <= 0) { units.push(newUnit('goblin', 'enemy', 0, VW + 16)); toSpawn--; spawnTimer = SETTINGS.spawnInterval(day); }
+    if (spawnTimer <= 0) { units.push(newUnit('goblin', 'enemy', 0, VW + 16, randY(0))); toSpawn--; spawnTimer = SETTINGS.spawnInterval(day); }
   }
   const alive = units.filter(u => u.alive);
+  const moveToward = (u, tx, ty, sp, dt) => {
+    const dx = tx - u.x, dy = ty - u.y, d = Math.hypot(dx, dy);
+    if (d < 0.5) return;
+    const step = Math.min(d, sp * dt);
+    u.x += dx / d * step; u.y += dy / d * step;
+    if (Math.abs(dx) > 1) u.face = dx > 0 ? 1 : -1;
+  };
+  const clampY = u => { const f = FLOORS[u.floor]; u.y = Math.max(yTop(f), Math.min(yBot(f), u.y)); };
   for (const u of alive) {
     const s = SETTINGS.units[u.type];
     u.timer -= dt; u.flash = Math.max(0, u.flash - dt); u.lunge = Math.max(0, u.lunge - dt);
+    const foes = alive.filter(o => o.team !== u.team && o.floor === u.floor && o.x < VW + 4);
+    const nearest = foes.sort((a, b) => dist(u, a) - dist(u, b))[0];
     if (u.team === 'enemy') {
-      // 前（左）にいる、いちばん手前の味方
-      const blocker = alive.filter(a => a.team === 'ally' && a.floor === u.floor && a.x < u.x)
-                           .sort((a, b) => b.x - a.x)[0];
-      if (blocker && u.x - blocker.x <= s.range) {
-        if (u.timer <= 0) { hit(blocker, s.atk); u.timer = s.cd; u.lunge = 0.15; }
+      // 近くに味方がいれば向かっていく。いなければ左へ進む
+      if (nearest && dist(u, nearest) <= s.range) {
+        u.face = nearest.x > u.x ? 1 : -1;
+        if (u.timer <= 0) { hit(nearest, s.atk); u.timer = s.cd; u.lunge = 0.15; }
+      } else if (nearest && dist(u, nearest) <= s.notice) {
+        moveToward(u, nearest.x + (nearest.x < u.x ? 18 : -18), nearest.y, s.speed, dt);
       } else {
-        // 前のゴブリンに詰まっていたら待つ
-        const ahead = alive.some(o => o !== u && o.team === 'enemy' && o.floor === u.floor && o.x < u.x && u.x - o.x < 15);
-        if (!ahead) u.x -= s.speed * dt;
-        if (u.x < 8) {
-          if (u.floor < FLOORS.length - 1) { u.floor++; u.x = VW + 10; }
-        }
+        moveToward(u, u.x - 50, u.y, s.speed, dt);
+        if (u.x < 8 && u.floor < FLOORS.length - 1) { u.floor++; u.x = VW + 10; u.y = randY(u.floor); }
+      }
+    } else if (u.type === 'spear') {
+      // 槍兵：持ち場の近くに来たゴブリンへ数歩出ていく。いなければ持ち場へ戻る
+      const home = { x: u.hx, y: u.hy };
+      const chase = foes.filter(e => dist(home, e) <= s.notice).sort((a, b) => dist(u, a) - dist(u, b))[0];
+      if (chase && dist(u, chase) <= s.range) {
+        u.face = chase.x > u.x ? 1 : -1;
+        if (u.timer <= 0) { hit(chase, s.atk); u.timer = s.cd; u.lunge = 0.15; }
+      } else if (chase) {
+        moveToward(u, chase.x, chase.y, s.speed, dt);
+        const d = dist(u, home);
+        if (d > s.leash) { u.x = home.x + (u.x - home.x) * s.leash / d; u.y = home.y + (u.y - home.y) * s.leash / d; }
+      } else {
+        moveToward(u, home.x, home.y, s.speed, dt);
+        if (dist(u, home) < 1) u.face = 1;
       }
     } else {
-      // 味方：届く範囲で、いちばん近いゴブリンを攻撃
-      const target = alive.filter(e => e.team === 'enemy' && e.floor === u.floor && e.x >= u.x - 6 && e.x - u.x <= s.range && e.x < VW)
-                          .sort((a, b) => a.x - b.x)[0];
-      if (target && u.timer <= 0) {
+      // 弓兵・将軍：動かず、届く範囲でいちばん近いゴブリンを攻撃
+      if (nearest && dist(u, nearest) <= s.range && u.timer <= 0) {
         u.timer = s.cd; u.lunge = 0.15;
-        if (u.type === 'archer') {
-          const f = FLOORS[u.floor];
-          arrows.push({ x: u.x + 16, y: f.ground - 22, target, floor: u.floor, dmg: s.atk });
-        } else hit(target, s.atk);
+        if (u.type === 'archer') arrows.push({ x: u.x + 14, y: u.y - 22, target: nearest, floor: u.floor, dmg: s.atk });
+        else hit(nearest, s.atk);
       }
     }
+    clampY(u);
   }
-  // 矢
+  // ゴブリン同士が重なりすぎないように少し押し合う
+  const gobs = alive.filter(u => u.team === 'enemy');
+  for (let i = 0; i < gobs.length; i++) for (let j = i + 1; j < gobs.length; j++) {
+    const a = gobs[i], b = gobs[j];
+    if (a.floor !== b.floor) continue;
+    const d = dist(a, b);
+    if (d > 0 && d < 14) { const k = (14 - d) / 2 / d; a.x -= (b.x - a.x) * k; a.y -= (b.y - a.y) * k; b.x += (b.x - a.x) * k; b.y += (b.y - a.y) * k; clampY(a); clampY(b); }
+  }
+  // 矢（狙った相手に向かって飛ぶ）
   for (const a of arrows) {
-    a.x += 320 * dt;
-    if (!a.target.alive || a.target.floor !== a.floor) a.done = true;
-    else if (a.x >= a.target.x - 6) { hit(a.target, a.dmg); a.done = true; }
+    const t = a.target, ty = t.y - 20;
+    if (!t.alive || t.floor !== a.floor) { a.done = true; continue; }
+    const dx = t.x - a.x, dy = ty - a.y, d = Math.hypot(dx, dy), step = 320 * dt;
+    a.ang = Math.atan2(dy, dx);
+    if (d <= step + 4) { hit(t, a.dmg); a.done = true; }
+    else { a.x += dx / d * step; a.y += dy / d * step; }
   }
   arrows = arrows.filter(a => !a.done);
   for (const p of popups) { p.t -= dt; p.y -= 24 * dt; }
@@ -282,12 +321,14 @@ function drawFloor(f) {
 function drawUnit(u) {
   const f = FLOORS[u.floor], sp = IMG[u.type];
   const w = sp.w * PX, h = sp.h * PX;
-  const dir = u.team === 'ally' ? 1 : -1;
-  const ox = u.lunge > 0 ? dir * 4 : 0;
-  const x = Math.round(u.x - w / 2 + ox), y = f.ground - h;
+  const base = u.team === 'ally' ? 1 : -1;           // 絵がもともと向いている向き
+  const ox = u.lunge > 0 ? u.face * 4 : 0;
+  const x = Math.round(u.x - w / 2 + ox), y = Math.round(u.y - h);
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
-  ctx.beginPath(); ctx.ellipse(u.x, f.ground, w * 0.32, 5, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.drawImage(u.flash > 0 ? sp.flash : sp.img, x, y, w, h);
+  ctx.beginPath(); ctx.ellipse(u.x, u.y, w * 0.32, 5, 0, 0, Math.PI * 2); ctx.fill();
+  const pic = u.flash > 0 ? sp.flash : sp.img;
+  if (u.face !== base) { ctx.save(); ctx.translate(x + w, y); ctx.scale(-1, 1); ctx.drawImage(pic, 0, 0, w, h); ctx.restore(); }
+  else ctx.drawImage(pic, x, y, w, h);
   // HP バー（将軍は上のバーに出すので省く）
   if (u.type !== 'shogun' && u.hp < u.maxhp) {
     ctx.fillStyle = '#000'; ctx.fillRect(u.x - 15, y - 7, 30, 4);
@@ -335,14 +376,18 @@ function draw() {
   ctx.fillStyle = '#120e0e'; ctx.fillRect(0, 0, VW, VH);
   drawTopBar();
   for (const f of FLOORS) drawFloor(f);
-  const list = units.filter(u => u.alive && u.x < VW + 20).sort((a, b) => a.floor - b.floor);
+  const list = units.filter(u => u.alive && u.x < VW + 20).sort((a, b) => a.floor - b.floor || a.y - b.y);
   for (const u of list) {
     const f = FLOORS[u.floor];
     ctx.save(); ctx.beginPath(); ctx.rect(6, f.top, VW - 12, f.h); ctx.clip();
     drawUnit(u); ctx.restore();
   }
   ctx.fillStyle = '#e8e0d0';
-  for (const a of arrows) ctx.fillRect(Math.round(a.x - 8), a.y, 12, 2);
+  ctx.strokeStyle = '#e8e0d0'; ctx.lineWidth = 2;
+  for (const a of arrows) {
+    const c = Math.cos(a.ang || 0), sn = Math.sin(a.ang || 0);
+    ctx.beginPath(); ctx.moveTo(a.x - c * 10, a.y - sn * 10); ctx.lineTo(a.x, a.y); ctx.stroke();
+  }
   ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
   for (const p of popups) {
     ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillText(p.text, p.x + 1, p.y + 1);
