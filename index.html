@@ -20,7 +20,7 @@
 <script>
 // ============================================================
 // 塔の防衛（仮） プロトタイプ
-// 数字（HP・攻撃力など）はすべて仮。遊びながら下の SETTINGS を直す。
+// 数字（HP・攻撃力・値段など）はすべて仮。遊びながら下の SETTINGS を直す。
 // ============================================================
 const SETTINGS = {
   units: {
@@ -32,17 +32,26 @@ const SETTINGS = {
   },
   // 槍兵：notice = 持ち場からこの距離以内のゴブリンに気づく、leash = 持ち場から離れてよい距離
   // ゴブリン：notice = この距離以内の味方に向かっていく（いなければ左へ進む）
-  goblinsOnDay: day => 3 + (day - 1) * 2, // その日に来るゴブリンの数
+  goblinsOnDay: day => 3 + (day - 1) * 2,                    // その日に来るゴブリンの数
   spawnInterval: day => Math.max(0.7, 2.2 - (day - 1) * 0.15), // ゴブリンが来る間隔（秒）
   goblinHpRate: day => 1 + (day - 1) * 0.1,                  // 日ごとのゴブリンの HP の倍率
-  // 味方の配置。x は左からの位置、d は奥行き（0 = 奥、1 = 手前）。F1 = 1階、F2 = 2階
-  // 槍兵が前で奥と手前を固め、弓兵が後ろから撃つ形
-  layout: {
-    0: [ { type: 'archer', x: 70,  d: 0.3 }, { type: 'archer', x: 90, d: 0.8 },
-         { type: 'spear',  x: 175, d: 0.1 }, { type: 'spear',  x: 190, d: 0.9 } ],
-    1: [ { type: 'shogun', x: 55,  d: 0.5 }, { type: 'archer', x: 105, d: 0.2 },
-         { type: 'spear',  x: 175, d: 0.6 } ],
-  },
+
+  // お金
+  moneyPerGoblin: 3,                       // ゴブリン 1 体を倒すともらえる
+  dayBonus: day => 10 + day * 2,           // 1 日守りきるともらえる
+  price: { spear: 30, archer: 40 },        // 兵の枠（兵つき）の値段
+  floorPrice: floors => 150 * (floors - 1),// 階を増やす値段（今の階の数で決まる）
+  maxFloors: 5,
+  maxPerFloor: 6,                          // 1 つの階に置ける兵の数（将軍は数えない）
+
+  // はじめの配置。floor は 0 = 1階。x は左からの位置、d は奥行き（0 = 奥、1 = 手前）
+  startFloors: 2,
+  startRoster: [
+    { type: 'archer', floor: 0, x: 70,  d: 0.3 }, { type: 'archer', floor: 0, x: 90,  d: 0.8 },
+    { type: 'spear',  floor: 0, x: 175, d: 0.1 }, { type: 'spear',  floor: 0, x: 190, d: 0.9 },
+    { type: 'archer', floor: 1, x: 105, d: 0.2 }, { type: 'spear',  floor: 1, x: 175, d: 0.6 },
+  ],
+  shogunPos: { x: 55, d: 0.5 },            // 将軍はいつも一番上の階のここ
 };
 
 // ---------------- ドット絵（差し替えやすいように文字で持つ） ----------------
@@ -167,17 +176,46 @@ function makeSprite(text) {
 }
 const IMG = {}; for (const k in SPRITES) IMG[k] = makeSprite(SPRITES[k]);
 
+// ---------------- 保存（スマホの中） ----------------
+const SAVE_KEY = 'tower-game-save-v1';
+let save;
+function freshSave() {
+  return { money: 0, maxDay: 1, floors: SETTINGS.startFloors, roster: SETTINGS.startRoster.map(u => ({ ...u })) };
+}
+function loadSave() {
+  try { const t = localStorage.getItem(SAVE_KEY); if (t) return JSON.parse(t); } catch (e) {}
+  return freshSave();
+}
+function writeSave() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+save = loadSave();
+
 // ---------------- 画面の大きさ ----------------
-const VW = 360, VH = 640;           // 設計上の画面サイズ
-const PX = 2;                        // ドット 1 マスの大きさ
-const FLOORS = [                     // 階の位置（F1 が下）
-  { top: 300, h: 230, ground: 500, name: 'F1', bg: ['#4a5466', '#3c4454'], wall: '#2c3240' },
-  { top: 66,  h: 230, ground: 266, name: 'F2', bg: ['#6a5c48', '#5a4e3c'], wall: '#3a3024' },
+const VW = 360, VH = 640;
+const AREA_TOP = 66, AREA_BOTTOM = 536;  // 塔を描く範囲
+const FLOOR_LOOK = [
+  { bg: ['#4a5466', '#3c4454'], wall: '#2c3240' },
+  { bg: ['#6a5c48', '#5a4e3c'], wall: '#3a3024' },
+  { bg: ['#4e5e4a', '#40503c'], wall: '#2c3828' },
+  { bg: ['#5e4a5e', '#4e3c4e'], wall: '#382838' },
+  { bg: ['#6a4a40', '#5a3c34'], wall: '#3a2620' },
 ];
-// 床の奥行き（足元の y の範囲）
-const yTop = f => f.ground - 36, yBot = f => f.ground + 22;
-const depthToY = (f, d) => yTop(f) + (yBot(f) - yTop(f)) * d;
+let FLOORS = [], PX = 2;
+function layoutFloors() {
+  const n = save.floors;
+  PX = n <= 2 ? 2 : 1;                 // 3 階からは半分の大きさ
+  const k = PX / 2;
+  const h = (AREA_BOTTOM - AREA_TOP) / n;
+  FLOORS = [];
+  for (let i = 0; i < n; i++) {
+    const top = AREA_BOTTOM - h * (i + 1);
+    const ground = top + h * 0.87;
+    FLOORS.push({ top, h, ground, yTop: ground - 36 * k, yBot: ground + 22 * k, name: 'F' + (i + 1), ...FLOOR_LOOK[i % FLOOR_LOOK.length] });
+  }
+}
+const depthToY = (f, d) => f.yTop + (f.yBot - f.yTop) * d;
+const yToDepth = (f, y) => Math.max(0, Math.min(1, (y - f.yTop) / (f.yBot - f.yTop)));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 let scale = 1;
 function resize() {
@@ -191,8 +229,10 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 // ---------------- ゲームの状態 ----------------
-let day = 1, units = [], arrows = [], popups = [];
-let toSpawn = 0, spawnTimer = 0, state = 'ready', speed = 1;
+// state: prep（準備）/ placing（兵を置く）/ battle / win / lose / choose（始める日を選ぶ）
+let day = save.maxDay, units = [], arrows = [], popups = [];
+let toSpawn = 0, spawnTimer = 0, state = 'prep', speed = 1;
+let placingType = null, earned = 0, chooseDay = 1, message = '', messageT = 0;
 
 function newUnit(type, team, floor, x, y) {
   const s = SETTINGS.units[type];
@@ -201,25 +241,37 @@ function newUnit(type, team, floor, x, y) {
 }
 const randY = floor => depthToY(FLOORS[floor], 0.1 + Math.random() * 0.8);
 function setupDay() {
-  units = []; arrows = []; popups = [];
-  for (const f in SETTINGS.layout) for (const u of SETTINGS.layout[f]) units.push(newUnit(u.type, 'ally', +f, u.x, depthToY(FLOORS[+f], u.d)));
+  layoutFloors();
+  units = []; arrows = []; popups = []; earned = 0;
+  const top = save.floors - 1;
+  units.push(newUnit('shogun', 'ally', top, SETTINGS.shogunPos.x, depthToY(FLOORS[top], SETTINGS.shogunPos.d)));
+  for (const r of save.roster) units.push(newUnit(r.type, 'ally', r.floor, r.x, depthToY(FLOORS[r.floor], r.d)));
   toSpawn = SETTINGS.goblinsOnDay(day); spawnTimer = 0.5;
-  state = 'ready';
 }
 const shogun = () => units.find(u => u.type === 'shogun');
 const goblinsLeft = () => toSpawn + units.filter(u => u.team === 'enemy' && u.alive).length;
+const onFloor = f => save.roster.filter(r => r.floor === f).length;
+function say(text) { message = text; messageT = 2.2; }
 
 function hit(target, dmg) {
   if (!target.alive) return;
   target.hp -= dmg; target.flash = 0.12;
-  popups.push({ x: target.x, y: target.y - IMG[target.type].h * PX - 4, text: String(dmg), t: 0.8 });
-  if (target.hp <= 0) { target.hp = 0; target.alive = false; }
+  popups.push({ x: target.x, y: target.y - IMG[target.type].h * PX - 4, text: String(dmg), t: 0.8, color: '#fff' });
+  if (target.hp <= 0) {
+    target.hp = 0; target.alive = false;
+    if (target.team === 'enemy') {
+      save.money += SETTINGS.moneyPerGoblin; earned += SETTINGS.moneyPerGoblin;
+      popups.push({ x: target.x, y: target.y - 10, text: '+' + SETTINGS.moneyPerGoblin + '両', t: 0.9, color: '#ffd84a' });
+    }
+  }
 }
 
 // ---------------- 1 コマ分の動き ----------------
 function update(dt) {
+  if (messageT > 0) messageT -= dt;
+  for (const p of popups) { p.t -= dt; p.y -= 24 * dt; }
+  popups = popups.filter(p => p.t > 0);
   if (state !== 'battle') return;
-  // ゴブリンが来る
   if (toSpawn > 0) {
     spawnTimer -= dt;
     if (spawnTimer <= 0) { units.push(newUnit('goblin', 'enemy', 0, VW + 16, randY(0))); toSpawn--; spawnTimer = SETTINGS.spawnInterval(day); }
@@ -232,14 +284,13 @@ function update(dt) {
     u.x += dx / d * step; u.y += dy / d * step;
     if (Math.abs(dx) > 1) u.face = dx > 0 ? 1 : -1;
   };
-  const clampY = u => { const f = FLOORS[u.floor]; u.y = Math.max(yTop(f), Math.min(yBot(f), u.y)); };
+  const clampY = u => { const f = FLOORS[u.floor]; u.y = Math.max(f.yTop, Math.min(f.yBot, u.y)); };
   for (const u of alive) {
     const s = SETTINGS.units[u.type];
     u.timer -= dt; u.flash = Math.max(0, u.flash - dt); u.lunge = Math.max(0, u.lunge - dt);
     const foes = alive.filter(o => o.team !== u.team && o.floor === u.floor && o.x < VW + 4);
     const nearest = foes.sort((a, b) => dist(u, a) - dist(u, b))[0];
     if (u.team === 'enemy') {
-      // 近くに味方がいれば向かっていく。いなければ左へ進む
       if (nearest && dist(u, nearest) <= s.range) {
         u.face = nearest.x > u.x ? 1 : -1;
         if (u.timer <= 0) { hit(nearest, s.atk); u.timer = s.cd; u.lunge = 0.15; }
@@ -250,7 +301,6 @@ function update(dt) {
         if (u.x < 8 && u.floor < FLOORS.length - 1) { u.floor++; u.x = VW + 10; u.y = randY(u.floor); }
       }
     } else if (u.type === 'spear') {
-      // 槍兵：持ち場の近くに来たゴブリンへ数歩出ていく。いなければ持ち場へ戻る
       const home = { x: u.hx, y: u.hy };
       const chase = foes.filter(e => dist(home, e) <= s.notice).sort((a, b) => dist(u, a) - dist(u, b))[0];
       if (chase && dist(u, chase) <= s.range) {
@@ -265,16 +315,14 @@ function update(dt) {
         if (dist(u, home) < 1) u.face = 1;
       }
     } else {
-      // 弓兵・将軍：動かず、届く範囲でいちばん近いゴブリンを攻撃
       if (nearest && dist(u, nearest) <= s.range && u.timer <= 0) {
         u.timer = s.cd; u.lunge = 0.15;
-        if (u.type === 'archer') arrows.push({ x: u.x + 14, y: u.y - 22, target: nearest, floor: u.floor, dmg: s.atk });
+        if (u.type === 'archer') arrows.push({ x: u.x + 14 * PX / 2, y: u.y - 22 * PX / 2, target: nearest, floor: u.floor, dmg: s.atk });
         else hit(nearest, s.atk);
       }
     }
     clampY(u);
   }
-  // ゴブリン同士が重なりすぎないように少し押し合う
   const gobs = alive.filter(u => u.team === 'enemy');
   for (let i = 0; i < gobs.length; i++) for (let j = i + 1; j < gobs.length; j++) {
     const a = gobs[i], b = gobs[j];
@@ -282,9 +330,8 @@ function update(dt) {
     const d = dist(a, b);
     if (d > 0 && d < 14) { const k = (14 - d) / 2 / d; a.x -= (b.x - a.x) * k; a.y -= (b.y - a.y) * k; b.x += (b.x - a.x) * k; b.y += (b.y - a.y) * k; clampY(a); clampY(b); }
   }
-  // 矢（狙った相手に向かって飛ぶ）
   for (const a of arrows) {
-    const t = a.target, ty = t.y - 20;
+    const t = a.target, ty = t.y - 20 * PX / 2;
     if (!t.alive || t.floor !== a.floor) { a.done = true; continue; }
     const dx = t.x - a.x, dy = ty - a.y, d = Math.hypot(dx, dy), step = 320 * dt;
     a.ang = Math.atan2(dy, dx);
@@ -292,48 +339,70 @@ function update(dt) {
     else { a.x += dx / d * step; a.y += dy / d * step; }
   }
   arrows = arrows.filter(a => !a.done);
-  for (const p of popups) { p.t -= dt; p.y -= 24 * dt; }
-  popups = popups.filter(p => p.t > 0);
   // 勝ち負け
-  if (!shogun().alive) state = 'lose';
-  else if (goblinsLeft() === 0) state = 'win';
+  if (!shogun().alive) { state = 'lose'; writeSave(); }
+  else if (goblinsLeft() === 0) {
+    const bonus = SETTINGS.dayBonus(day);
+    save.money += bonus; earned += bonus;
+    save.maxDay = Math.max(save.maxDay, day + 1);
+    state = 'win'; writeSave();
+  }
 }
 
 // ---------------- 描く ----------------
-function drawFloor(f) {
-  // 壁
+let buttons = [];
+function button(x, y, w, h, label, onTap, opt = {}) {
+  const enabled = opt.enabled !== false;
+  ctx.fillStyle = !enabled ? '#3a302c' : (opt.color || '#6a3a1a'); ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = enabled ? '#d0904a' : '#5a4a40'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = enabled ? '#fff' : '#8a7a70'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const lines = label.split('\n');
+  ctx.font = `bold ${opt.size || 15}px sans-serif`;
+  lines.forEach((l, i) => {
+    if (i === 1) ctx.font = `bold ${(opt.size || 15) - 3}px sans-serif`;
+    ctx.fillText(l, x + w / 2, y + h / 2 + (i - (lines.length - 1) / 2) * 17);
+  });
+  buttons.push({ x, y, w, h, onTap, enabled });
+}
+function drawFloor(f, i) {
+  const k = PX / 2;
   ctx.fillStyle = f.wall; ctx.fillRect(6, f.top, VW - 12, f.h);
-  for (let x = 20; x < VW - 12; x += 56) { ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(x, f.top + 10, 18, f.ground - f.top - 60); }
-  // 床（市松模様）
-  const fy = f.ground - 40;
-  for (let y = fy, row = 0; y < f.top + f.h; y += 12, row++)
-    for (let x = 6, col = 0; x < VW - 6; x += 24, col++) {
-      ctx.fillStyle = f.bg[(row + col) % 2]; ctx.fillRect(x, y, 24, 12);
+  for (let x = 20; x < VW - 12; x += 56) { ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(x, f.top + 6, 18, Math.max(0, f.yTop - f.top - 24 * k)); }
+  const tile = 12 * k;
+  ctx.save(); ctx.beginPath(); ctx.rect(6, f.top, VW - 12, f.h); ctx.clip();
+  for (let y = f.yTop - 14 * k, row = 0; y < f.top + f.h; y += tile, row++)
+    for (let x = 6, col = 0; x < VW - 6; x += 24 * k, col++) {
+      ctx.fillStyle = f.bg[(row + col) % 2]; ctx.fillRect(x, y, 24 * k, tile);
     }
-  // 枠
-  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(6, f.top, VW - 12, f.h);
-  // 階の名前
-  ctx.fillStyle = 'rgba(20,14,12,0.85)'; ctx.fillRect(VW / 2 - 44, f.top + 8, 88, 24);
-  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 1; ctx.strokeRect(VW / 2 - 44, f.top + 8, 88, 24);
-  ctx.fillStyle = '#f0d8a0'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(f.name, VW / 2, f.top + 20);
+  ctx.restore();
+  // 置ける場所の目印
+  if (state === 'placing') {
+    const full = onFloor(i) >= SETTINGS.maxPerFloor;
+    ctx.fillStyle = full ? 'rgba(200,40,40,0.25)' : 'rgba(255,220,120,0.18)';
+    ctx.fillRect(6, f.yTop - 4, VW - 12, f.yBot - f.yTop + 8);
+  }
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2; ctx.strokeRect(6, f.top, VW - 12, f.h);
+  const bw = 70 * (PX === 2 ? 1 : 0.8), bh = PX === 2 ? 24 : 18;
+  ctx.fillStyle = 'rgba(20,14,12,0.85)'; ctx.fillRect(VW / 2 - bw / 2, f.top + 6, bw, bh);
+  ctx.fillStyle = '#f0d8a0'; ctx.font = `bold ${PX === 2 ? 16 : 12}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(f.name + (state === 'prep' || state === 'placing' ? `  ${onFloor(i)}/${SETTINGS.maxPerFloor}` : ''), VW / 2, f.top + 6 + bh / 2);
 }
 function drawUnit(u) {
-  const f = FLOORS[u.floor], sp = IMG[u.type];
+  const sp = IMG[u.type];
   const w = sp.w * PX, h = sp.h * PX;
-  const base = u.team === 'ally' ? 1 : -1;           // 絵がもともと向いている向き
-  const ox = u.lunge > 0 ? u.face * 4 : 0;
+  const base = u.team === 'ally' ? 1 : -1;
+  const ox = u.lunge > 0 ? u.face * 2 * PX : 0;
   const x = Math.round(u.x - w / 2 + ox), y = Math.round(u.y - h);
   ctx.fillStyle = 'rgba(0,0,0,0.35)';
-  ctx.beginPath(); ctx.ellipse(u.x, u.y, w * 0.32, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(u.x, u.y, w * 0.32, 2.5 * PX, 0, 0, Math.PI * 2); ctx.fill();
   const pic = u.flash > 0 ? sp.flash : sp.img;
   if (u.face !== base) { ctx.save(); ctx.translate(x + w, y); ctx.scale(-1, 1); ctx.drawImage(pic, 0, 0, w, h); ctx.restore(); }
   else ctx.drawImage(pic, x, y, w, h);
-  // HP バー（将軍は上のバーに出すので省く）
   if (u.type !== 'shogun' && u.hp < u.maxhp) {
-    ctx.fillStyle = '#000'; ctx.fillRect(u.x - 15, y - 7, 30, 4);
+    const bw = 15 * PX;
+    ctx.fillStyle = '#000'; ctx.fillRect(u.x - bw / 2, y - 6, bw, 3);
     ctx.fillStyle = u.team === 'ally' ? '#4ccf6a' : '#e8c040';
-    ctx.fillRect(u.x - 15, y - 7, 30 * u.hp / u.maxhp, 4);
+    ctx.fillRect(u.x - bw / 2, y - 6, bw * u.hp / u.maxhp, 3);
   }
 }
 function drawTopBar() {
@@ -354,61 +423,115 @@ function drawTopBar() {
   ctx.fillStyle = '#000'; ctx.fillRect(222, 34, 126, 10);
   ctx.fillStyle = '#c84030'; ctx.fillRect(222, 34, 126 * goblinsLeft() / total, 10);
 }
-const speedBtn = { x: VW - 78, y: 552, w: 66, h: 44 };
-function drawBottom() {
-  ctx.fillStyle = '#1e1614'; ctx.fillRect(0, 536, VW, VH - 536);
-  ctx.fillStyle = '#6a3a1a'; ctx.fillRect(speedBtn.x, speedBtn.y, speedBtn.w, speedBtn.h);
-  ctx.strokeStyle = '#d0904a'; ctx.lineWidth = 2; ctx.strokeRect(speedBtn.x, speedBtn.y, speedBtn.w, speedBtn.h);
-  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(speed === 1 ? '▶ ×1' : '▶▶ ×2', speedBtn.x + speedBtn.w / 2, speedBtn.y + speedBtn.h / 2);
-  ctx.fillStyle = '#6a5a50'; ctx.font = '12px sans-serif'; ctx.textAlign = 'left';
-  ctx.fillText('（スキルはあとで追加）', 14, speedBtn.y + speedBtn.h / 2);
+function drawMoney(x, y) {
+  ctx.fillStyle = '#ffd84a'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(`${save.money} 両`, x, y);
 }
-function drawOverlay(title, sub) {
+function drawBottom() {
+  ctx.fillStyle = '#1e1614'; ctx.fillRect(0, AREA_BOTTOM, VW, VH - AREA_BOTTOM);
+  if (state === 'battle' || state === 'win' || state === 'lose') {
+    drawMoney(14, 574);
+    button(VW - 78, 552, 66, 44, speed === 1 ? '▶ ×1' : '▶▶ ×2', () => { speed = speed === 1 ? 2 : 1; }, { size: 18 });
+  } else if (state === 'prep') {
+    drawMoney(14, 556);
+    ctx.fillStyle = '#a89888'; ctx.font = '12px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText('兵を買ったら床をタップして置く', VW - 12, 556);
+    const y = 574, h = 52;
+    const canFloor = save.floors < SETTINGS.maxFloors;
+    const fp = SETTINGS.floorPrice(save.floors);
+    button(10, y, 78, h, `槍兵\n${SETTINGS.price.spear}両`, () => startPlacing('spear'), { enabled: save.money >= SETTINGS.price.spear });
+    button(94, y, 78, h, `弓兵\n${SETTINGS.price.archer}両`, () => startPlacing('archer'), { enabled: save.money >= SETTINGS.price.archer });
+    button(178, y, 78, h, canFloor ? `階を増やす\n${fp}両` : '階は最大', buyFloor, { enabled: canFloor && save.money >= fp, size: 13 });
+    button(262, y, 88, h, `出陣\n${day}日目`, () => { setupDay(); state = 'battle'; }, { color: '#8a2a20' });
+  } else if (state === 'placing') {
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText(`${placingType === 'spear' ? '槍兵' : '弓兵'}を置く床をタップ`, 14, 588);
+    button(VW - 98, 566, 86, 44, 'やめる', () => { state = 'prep'; placingType = null; });
+  }
+}
+function drawOverlay(title, sub, btns) {
   ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, VW, VH);
-  ctx.fillStyle = '#2a1e1a'; ctx.fillRect(30, 240, VW - 60, 150);
-  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(30, 240, VW - 60, 150);
+  ctx.fillStyle = '#2a1e1a'; ctx.fillRect(30, 220, VW - 60, 200);
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(30, 220, VW - 60, 200);
   ctx.fillStyle = '#ffe2a0'; ctx.font = 'bold 24px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(title, VW / 2, 295);
-  ctx.fillStyle = '#ffffff'; ctx.font = '15px sans-serif'; ctx.fillText(sub, VW / 2, 345);
+  ctx.fillText(title, VW / 2, 262);
+  ctx.fillStyle = '#ffffff'; ctx.font = '15px sans-serif';
+  sub.split('\n').forEach((l, i) => ctx.fillText(l, VW / 2, 302 + i * 22));
+  buttons = []; // 重ねて表示している間は、下のボタンは押せない
+  btns();
 }
 function draw() {
+  buttons = [];
   ctx.fillStyle = '#120e0e'; ctx.fillRect(0, 0, VW, VH);
   drawTopBar();
-  for (const f of FLOORS) drawFloor(f);
+  FLOORS.forEach((f, i) => drawFloor(f, i));
   const list = units.filter(u => u.alive && u.x < VW + 20).sort((a, b) => a.floor - b.floor || a.y - b.y);
   for (const u of list) {
     const f = FLOORS[u.floor];
     ctx.save(); ctx.beginPath(); ctx.rect(6, f.top, VW - 12, f.h); ctx.clip();
     drawUnit(u); ctx.restore();
   }
-  ctx.fillStyle = '#e8e0d0';
-  ctx.strokeStyle = '#e8e0d0'; ctx.lineWidth = 2;
+  ctx.strokeStyle = '#e8e0d0'; ctx.lineWidth = PX;
   for (const a of arrows) {
-    const c = Math.cos(a.ang || 0), sn = Math.sin(a.ang || 0);
-    ctx.beginPath(); ctx.moveTo(a.x - c * 10, a.y - sn * 10); ctx.lineTo(a.x, a.y); ctx.stroke();
+    const c = Math.cos(a.ang || 0), sn = Math.sin(a.ang || 0), L = 5 * PX;
+    ctx.beginPath(); ctx.moveTo(a.x - c * L, a.y - sn * L); ctx.lineTo(a.x, a.y); ctx.stroke();
   }
   ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
   for (const p of popups) {
     ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillText(p.text, p.x + 1, p.y + 1);
-    ctx.fillStyle = '#fff'; ctx.fillText(p.text, p.x, p.y);
+    ctx.fillStyle = p.color; ctx.fillText(p.text, p.x, p.y);
   }
   drawBottom();
-  if (state === 'ready') drawOverlay(`${day}日目の防衛戦`, 'タップして開始');
-  if (state === 'win') drawOverlay('防衛成功！', `タップで${day + 1}日目へ`);
-  if (state === 'lose') drawOverlay('落城…', `${day}日目で力尽きた（タップで1日目から）`);
+  if (messageT > 0) {
+    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(40, AREA_TOP + 4, VW - 80, 30);
+    ctx.fillStyle = '#ffe2a0'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(message, VW / 2, AREA_TOP + 19);
+  }
+  if (state === 'win') drawOverlay('防衛成功！', `この日の稼ぎ：${earned}両\n（守りきったボーナス ${SETTINGS.dayBonus(day)}両をふくむ）`, () => {
+    button(VW / 2 - 70, 360, 140, 44, `${day + 1}日目の準備へ`, () => { day++; setupDay(); state = 'prep'; });
+  });
+  if (state === 'lose') drawOverlay('落城…', `${day}日目で力尽きた\nお金と兵はそのまま残る`, () => {
+    button(VW / 2 - 80, 360, 160, 44, '始める日を選ぶ', () => { chooseDay = day; state = 'choose'; });
+  });
+  if (state === 'choose') drawOverlay('どの日から始める？', `到達した日：${save.maxDay}日目まで`, () => {
+    button(60, 338, 48, 40, '◀', () => { chooseDay = Math.max(1, chooseDay - 1); }, { size: 18 });
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(`${chooseDay}日目`, VW / 2, 358);
+    button(VW - 108, 338, 48, 40, '▶', () => { chooseDay = Math.min(save.maxDay, chooseDay + 1); }, { size: 18 });
+    button(VW / 2 - 60, 386, 120, 28, 'この日から', () => { day = chooseDay; setupDay(); state = 'prep'; }, { color: '#8a2a20', size: 14 });
+  });
+}
+
+// ---------------- 準備画面の操作 ----------------
+function startPlacing(type) { placingType = type; state = 'placing'; }
+function buyFloor() {
+  const fp = SETTINGS.floorPrice(save.floors);
+  if (save.floors >= SETTINGS.maxFloors || save.money < fp) return;
+  save.money -= fp; save.floors++;
+  writeSave(); setupDay();
+  say(`F${save.floors} を増やした。将軍は最上階へ`);
+}
+function placeAt(x, y) {
+  const i = FLOORS.findIndex(f => y >= f.top && y < f.top + f.h);
+  if (i < 0) return;
+  const f = FLOORS[i];
+  if (onFloor(i) >= SETTINGS.maxPerFloor) { say(`F${i + 1} はもういっぱい（${SETTINGS.maxPerFloor}人まで）`); return; }
+  const price = SETTINGS.price[placingType];
+  if (save.money < price) { state = 'prep'; return; }
+  save.money -= price;
+  save.roster.push({ type: placingType, floor: i, x: Math.round(Math.max(24, Math.min(VW - 40, x))), d: +yToDepth(f, y).toFixed(2) });
+  writeSave(); setupDay();
+  state = 'prep'; placingType = null;
 }
 
 // ---------------- タップ ----------------
 cv.addEventListener('pointerdown', e => {
   const r = cv.getBoundingClientRect();
   const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
-  if (x >= speedBtn.x && x <= speedBtn.x + speedBtn.w && y >= speedBtn.y && y <= speedBtn.y + speedBtn.h) {
-    speed = speed === 1 ? 2 : 1; return;
+  for (const b of buttons) {
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { if (b.enabled) b.onTap(); return; }
   }
-  if (state === 'ready') state = 'battle';
-  else if (state === 'win') { day++; setupDay(); }
-  else if (state === 'lose') { day = 1; setupDay(); }
+  if (state === 'placing' && y >= AREA_TOP && y < AREA_BOTTOM) placeAt(x, y);
 });
 
 // ---------------- ループ ----------------
