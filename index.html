@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="塔の防衛">
+<link rel="apple-touch-icon" href="icon.png">
+<title>塔の防衛（仮）</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #120e0e; overflow: hidden; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ============================================================
+// 塔の防衛（仮） プロトタイプ
+// 数字（HP・攻撃力など）はすべて仮。遊びながら下の SETTINGS を直す。
+// ============================================================
+const SETTINGS = {
+  units: {
+    //        HP   攻撃  間隔(秒) 届く距離(px)
+    shogun: { hp: 200, atk: 18, cd: 1.0, range: 34 },
+    spear:  { hp: 60,  atk: 8,  cd: 0.8, range: 30 },
+    archer: { hp: 30,  atk: 6,  cd: 1.3, range: 230 },
+    goblin: { hp: 30,  atk: 5,  cd: 1.0, range: 26, speed: 28 },
+  },
+  goblinsOnDay: day => 3 + (day - 1) * 2, // その日に来るゴブリンの数
+  spawnInterval: day => Math.max(0.7, 2.2 - (day - 1) * 0.2), // ゴブリンが来る間隔（秒）
+  goblinHpRate: day => 1 + (day - 1) * 0.15,                 // 日ごとのゴブリンの HP の倍率
+  // 味方の配置（x は左からの位置）。F1 = 1階、F2 = 2階
+  layout: {
+    0: [ { type: 'archer', x: 70 }, { type: 'archer', x: 105 }, { type: 'spear', x: 160 }, { type: 'spear', x: 195 } ],
+    1: [ { type: 'shogun', x: 60 }, { type: 'archer', x: 115 }, { type: 'spear', x: 175 } ],
+  },
+};
+
+// ---------------- ドット絵（差し替えやすいように文字で持つ） ----------------
+const PAL = {
+  K:'#181216', B:'#343440', b:'#606274', G:'#e8be46', g:'#aa7828', W:'#f6f4ee', w:'#beb9b4',
+  S:'#ecbc94', s:'#c48c6e', R:'#ce2c28', r:'#f06450', D:'#78141e', P:'#784e2a', M:'#cdd2dc',
+  N:'#60aa46', Y:'#fadc3c', T:'#82603c', U:'#ce2c28'
+};
+const SPRITES = {
+  shogun: `
+................................
+...........G.........G..........
+...........GG.......GG..........
+............GG.....GG...........
+.............GGG.GGG............
+..............GgGgG.............
+...........KKKKKKKKKKK..........
+.........WWKbbbbbbbbbBK.........
+.......WWWWKbBBBBBBBBBBK...GGG..
+......WWWWwKBBBBBBBBBBBBK.GGGGG.
+.....WWWWwKGGGGGGGGGGGGGGKGGgGG.
+....WWWWwKBBBKSSSSSSSK....GGgGG.
+....WWWwwKBBBKSSSSKKKK....GGGGG.
+...WWWWwwKBBBKSSSSSKSK.....GGG..
+...WWWWwwKBBBKsSSSSSSSK.....K...
+...WWWWwwKBBBKsKKKKKKK......K...
+..WWWWWwwKBBBKKKKKKKK.......K...
+..WWWWWwwwKKKKKKKKK........SSK..
+..WWWWWwwKDDRRRRRRRRKK....SSK...
+..WWWWwwKDRRrrrRRRRRRRKKKRRK....
+..WWWWwwKDRrGGGGGGRRRRRRRRK.....
+..WWWWwKDDRRRRRRRRRRRDDKK.......
+...WWWwKDRRKKKKKKKKRRRDK........
+...WWWwKDRKBBBBBBBKRRDK.........
+....WWwKDRKBbBBbBBKRRDK.........
+....WWKDDRRGGGGGGGGRRDK.........
+.....WKDRDRDRDRDRDRDRDK.........
+......KDRDRDRDRDRDRDRDDK........
+......KDRDRDRDRDRDRDRDRK........
+.......KKKKKKKKKKKKKKKKK........
+........KBBBK....KBBBBK.........
+.......KBBBK......KBBBBK........
+......KBBBBK......KBBBBBK.......
+.....KKKKKKK......KKKKKKKK......`,
+  spear: `
+..............................
+........KKKKKK................
+......KKBBBBBBKK..............
+....KKBBBBBBBBBBKK............
+...KKKKKKKKKKKKKKKK...........
+......KSSSSSSK................
+......KSSSSKSK................
+......KSSSSSSSK...............
+.......KSSSSSK................
+......KDDRRRRDK...............
+.....KDRRRRRRRDK..........M...
+.....KDRRRRRRRSSPPPPPPPPPPMMM.
+.....KDRRRRRRRDK..........M...
+.....KDRKKKKKRDK..............
+.....KDDRRRRRDDK..............
+......KDRDRDRDK...............
+......KDRDRDRDK...............
+.......KKKKKKK................
+.......KBK.KBK................
+......KBBK.KBBK...............
+......KKKK.KKKK...............`,
+  archer: `
+........................
+........KKKKKK..........
+......KKBBBBBBKK........
+....KKBBBBBBBBBBKK......
+...KKKKKKKKKKKKKKKK.....
+......KSSSSSSK...wP.....
+......KSSSSKSK...w.P....
+......KSSSSSSSK..w..P...
+....M..KSSSSSK...w..P...
+....P.KUUUUUUUK..w..P...
+....PKUUUUUUUUUSSSSSP...
+....PKUUUUUUUUK..w..P...
+....PKUUKKKKKUK..w..P...
+....PKUUUUUUUUK..w..P...
+......KUUUUUUK...w.P....
+......KUUUUUUK...wP.....
+.......KKKKKKK..........
+.......KBK.KBK..........
+......KBBK.KBBK.........
+......KKKK.KKKK.........`,
+  goblin: `
+......................
+....KK..........KK....
+....KNK..KKKKK.KNK....
+.....KNKKNNNNNKKNK....
+......KNNNNNNNNNK.....
+.....KNNYNNNNYNNK.....
+....KNNNNNNNNNNNK.....
+...KNNNNNNNNNNNK......
+....KNKwKwKNNNK.......
+.....KNNNNNNNK........
+......KTTTTTK.........
+.....KTTTTTTTK........
+..PPKNTTTTTTTNK.......
+.PPPPNTTTTTTTNK.......
+.PPP.KTTTTTTTK........
+..P...KTTTTTK.........
+......KNK.KNK.........
+.....KNNK.KNNK........
+.....KKKK.KKKK........`,
+};
+// 文字の絵 → 画像（ふつう版と、攻撃を受けたとき用の白い版）
+function makeSprite(text) {
+  const rows = text.trim().split('\n');
+  const w = Math.max(...rows.map(r => r.length)), h = rows.length;
+  const make = (flash) => {
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const x = cv.getContext('2d');
+    rows.forEach((r, j) => [...r].forEach((ch, i) => {
+      if (PAL[ch]) { x.fillStyle = flash ? '#ffffff' : PAL[ch]; x.fillRect(i, j, 1, 1); }
+    }));
+    return cv;
+  };
+  return { img: make(false), flash: make(true), w, h };
+}
+const IMG = {}; for (const k in SPRITES) IMG[k] = makeSprite(SPRITES[k]);
+
+// ---------------- 画面の大きさ ----------------
+const VW = 360, VH = 640;           // 設計上の画面サイズ
+const PX = 2;                        // ドット 1 マスの大きさ
+const FLOORS = [                     // 階の位置（F1 が下）
+  { top: 300, h: 230, ground: 500, name: 'F1', bg: ['#4a5466', '#3c4454'], wall: '#2c3240' },
+  { top: 66,  h: 230, ground: 266, name: 'F2', bg: ['#6a5c48', '#5a4e3c'], wall: '#3a3024' },
+];
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let scale = 1;
+function resize() {
+  scale = Math.min(innerWidth / VW, innerHeight / VH);
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.width = VW * scale + 'px'; cv.style.height = VH * scale + 'px';
+  cv.width = Math.round(VW * scale * dpr); cv.height = Math.round(VH * scale * dpr);
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+}
+addEventListener('resize', resize); resize();
+
+// ---------------- ゲームの状態 ----------------
+let day = 1, units = [], arrows = [], popups = [];
+let toSpawn = 0, spawnTimer = 0, state = 'ready', speed = 1;
+
+function newUnit(type, team, floor, x) {
+  const s = SETTINGS.units[type];
+  const hp = type === 'goblin' ? Math.round(s.hp * SETTINGS.goblinHpRate(day)) : s.hp;
+  return { type, team, floor, x, hp, maxhp: hp, timer: Math.random() * 0.3, flash: 0, lunge: 0, alive: true };
+}
+function setupDay() {
+  units = []; arrows = []; popups = [];
+  for (const f in SETTINGS.layout) for (const u of SETTINGS.layout[f]) units.push(newUnit(u.type, 'ally', +f, u.x));
+  toSpawn = SETTINGS.goblinsOnDay(day); spawnTimer = 0.5;
+  state = 'ready';
+}
+const shogun = () => units.find(u => u.type === 'shogun');
+const goblinsLeft = () => toSpawn + units.filter(u => u.team === 'enemy' && u.alive).length;
+
+function hit(target, dmg) {
+  if (!target.alive) return;
+  target.hp -= dmg; target.flash = 0.12;
+  const f = FLOORS[target.floor];
+  popups.push({ x: target.x, y: f.ground - IMG[target.type].h * PX - 4, text: String(dmg), t: 0.8 });
+  if (target.hp <= 0) { target.hp = 0; target.alive = false; }
+}
+
+// ---------------- 1 コマ分の動き ----------------
+function update(dt) {
+  if (state !== 'battle') return;
+  // ゴブリンが来る
+  if (toSpawn > 0) {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) { units.push(newUnit('goblin', 'enemy', 0, VW + 16)); toSpawn--; spawnTimer = SETTINGS.spawnInterval(day); }
+  }
+  const alive = units.filter(u => u.alive);
+  for (const u of alive) {
+    const s = SETTINGS.units[u.type];
+    u.timer -= dt; u.flash = Math.max(0, u.flash - dt); u.lunge = Math.max(0, u.lunge - dt);
+    if (u.team === 'enemy') {
+      // 前（左）にいる、いちばん手前の味方
+      const blocker = alive.filter(a => a.team === 'ally' && a.floor === u.floor && a.x < u.x)
+                           .sort((a, b) => b.x - a.x)[0];
+      if (blocker && u.x - blocker.x <= s.range) {
+        if (u.timer <= 0) { hit(blocker, s.atk); u.timer = s.cd; u.lunge = 0.15; }
+      } else {
+        // 前のゴブリンに詰まっていたら待つ
+        const ahead = alive.some(o => o !== u && o.team === 'enemy' && o.floor === u.floor && o.x < u.x && u.x - o.x < 15);
+        if (!ahead) u.x -= s.speed * dt;
+        if (u.x < 8) {
+          if (u.floor < FLOORS.length - 1) { u.floor++; u.x = VW + 10; }
+        }
+      }
+    } else {
+      // 味方：届く範囲で、いちばん近いゴブリンを攻撃
+      const target = alive.filter(e => e.team === 'enemy' && e.floor === u.floor && e.x >= u.x - 6 && e.x - u.x <= s.range && e.x < VW)
+                          .sort((a, b) => a.x - b.x)[0];
+      if (target && u.timer <= 0) {
+        u.timer = s.cd; u.lunge = 0.15;
+        if (u.type === 'archer') {
+          const f = FLOORS[u.floor];
+          arrows.push({ x: u.x + 16, y: f.ground - 22, target, floor: u.floor, dmg: s.atk });
+        } else hit(target, s.atk);
+      }
+    }
+  }
+  // 矢
+  for (const a of arrows) {
+    a.x += 320 * dt;
+    if (!a.target.alive || a.target.floor !== a.floor) a.done = true;
+    else if (a.x >= a.target.x - 6) { hit(a.target, a.dmg); a.done = true; }
+  }
+  arrows = arrows.filter(a => !a.done);
+  for (const p of popups) { p.t -= dt; p.y -= 24 * dt; }
+  popups = popups.filter(p => p.t > 0);
+  // 勝ち負け
+  if (!shogun().alive) state = 'lose';
+  else if (goblinsLeft() === 0) state = 'win';
+}
+
+// ---------------- 描く ----------------
+function drawFloor(f) {
+  // 壁
+  ctx.fillStyle = f.wall; ctx.fillRect(6, f.top, VW - 12, f.h);
+  for (let x = 20; x < VW - 12; x += 56) { ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(x, f.top + 10, 18, f.ground - f.top - 60); }
+  // 床（市松模様）
+  const fy = f.ground - 40;
+  for (let y = fy, row = 0; y < f.top + f.h; y += 12, row++)
+    for (let x = 6, col = 0; x < VW - 6; x += 24, col++) {
+      ctx.fillStyle = f.bg[(row + col) % 2]; ctx.fillRect(x, y, 24, 12);
+    }
+  // 枠
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(6, f.top, VW - 12, f.h);
+  // 階の名前
+  ctx.fillStyle = 'rgba(20,14,12,0.85)'; ctx.fillRect(VW / 2 - 44, f.top + 8, 88, 24);
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 1; ctx.strokeRect(VW / 2 - 44, f.top + 8, 88, 24);
+  ctx.fillStyle = '#f0d8a0'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(f.name, VW / 2, f.top + 20);
+}
+function drawUnit(u) {
+  const f = FLOORS[u.floor], sp = IMG[u.type];
+  const w = sp.w * PX, h = sp.h * PX;
+  const dir = u.team === 'ally' ? 1 : -1;
+  const ox = u.lunge > 0 ? dir * 4 : 0;
+  const x = Math.round(u.x - w / 2 + ox), y = f.ground - h;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(u.x, f.ground, w * 0.32, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.drawImage(u.flash > 0 ? sp.flash : sp.img, x, y, w, h);
+  // HP バー（将軍は上のバーに出すので省く）
+  if (u.type !== 'shogun' && u.hp < u.maxhp) {
+    ctx.fillStyle = '#000'; ctx.fillRect(u.x - 15, y - 7, 30, 4);
+    ctx.fillStyle = u.team === 'ally' ? '#4ccf6a' : '#e8c040';
+    ctx.fillRect(u.x - 15, y - 7, 30 * u.hp / u.maxhp, 4);
+  }
+}
+function drawTopBar() {
+  ctx.fillStyle = '#1e1614'; ctx.fillRect(0, 0, VW, 62);
+  const g = shogun();
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#f0e0c0'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('将軍', 12, 20);
+  ctx.textAlign = 'right'; ctx.fillText(`${g.hp}/${g.maxhp}`, 140, 20);
+  ctx.fillStyle = '#000'; ctx.fillRect(12, 34, 128, 10);
+  ctx.fillStyle = '#4ccf6a'; ctx.fillRect(12, 34, 128 * g.hp / g.maxhp, 10);
+  ctx.textAlign = 'center'; ctx.font = 'bold 20px sans-serif'; ctx.fillStyle = '#ffffff';
+  ctx.fillText(`${day}日目`, VW / 2, 31);
+  ctx.textAlign = 'left'; ctx.font = 'bold 15px sans-serif'; ctx.fillStyle = '#f0e0c0';
+  ctx.fillText('ゴブリン', 222, 20);
+  ctx.textAlign = 'right'; ctx.fillText(`残り ${goblinsLeft()}`, VW - 12, 20);
+  const total = SETTINGS.goblinsOnDay(day);
+  ctx.fillStyle = '#000'; ctx.fillRect(222, 34, 126, 10);
+  ctx.fillStyle = '#c84030'; ctx.fillRect(222, 34, 126 * goblinsLeft() / total, 10);
+}
+const speedBtn = { x: VW - 78, y: 552, w: 66, h: 44 };
+function drawBottom() {
+  ctx.fillStyle = '#1e1614'; ctx.fillRect(0, 536, VW, VH - 536);
+  ctx.fillStyle = '#6a3a1a'; ctx.fillRect(speedBtn.x, speedBtn.y, speedBtn.w, speedBtn.h);
+  ctx.strokeStyle = '#d0904a'; ctx.lineWidth = 2; ctx.strokeRect(speedBtn.x, speedBtn.y, speedBtn.w, speedBtn.h);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(speed === 1 ? '▶ ×1' : '▶▶ ×2', speedBtn.x + speedBtn.w / 2, speedBtn.y + speedBtn.h / 2);
+  ctx.fillStyle = '#6a5a50'; ctx.font = '12px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('（スキルはあとで追加）', 14, speedBtn.y + speedBtn.h / 2);
+}
+function drawOverlay(title, sub) {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, VW, VH);
+  ctx.fillStyle = '#2a1e1a'; ctx.fillRect(30, 240, VW - 60, 150);
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(30, 240, VW - 60, 150);
+  ctx.fillStyle = '#ffe2a0'; ctx.font = 'bold 24px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(title, VW / 2, 295);
+  ctx.fillStyle = '#ffffff'; ctx.font = '15px sans-serif'; ctx.fillText(sub, VW / 2, 345);
+}
+function draw() {
+  ctx.fillStyle = '#120e0e'; ctx.fillRect(0, 0, VW, VH);
+  drawTopBar();
+  for (const f of FLOORS) drawFloor(f);
+  const list = units.filter(u => u.alive && u.x < VW + 20).sort((a, b) => a.floor - b.floor);
+  for (const u of list) {
+    const f = FLOORS[u.floor];
+    ctx.save(); ctx.beginPath(); ctx.rect(6, f.top, VW - 12, f.h); ctx.clip();
+    drawUnit(u); ctx.restore();
+  }
+  ctx.fillStyle = '#e8e0d0';
+  for (const a of arrows) ctx.fillRect(Math.round(a.x - 8), a.y, 12, 2);
+  ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
+  for (const p of popups) {
+    ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillText(p.text, p.x + 1, p.y + 1);
+    ctx.fillStyle = '#fff'; ctx.fillText(p.text, p.x, p.y);
+  }
+  drawBottom();
+  if (state === 'ready') drawOverlay(`${day}日目の防衛戦`, 'タップして開始');
+  if (state === 'win') drawOverlay('防衛成功！', `タップで${day + 1}日目へ`);
+  if (state === 'lose') drawOverlay('落城…', `${day}日目で力尽きた（タップで1日目から）`);
+}
+
+// ---------------- タップ ----------------
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  if (x >= speedBtn.x && x <= speedBtn.x + speedBtn.w && y >= speedBtn.y && y <= speedBtn.y + speedBtn.h) {
+    speed = speed === 1 ? 2 : 1; return;
+  }
+  if (state === 'ready') state = 'battle';
+  else if (state === 'win') { day++; setupDay(); }
+  else if (state === 'lose') { day = 1; setupDay(); }
+});
+
+// ---------------- ループ ----------------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  for (let i = 0; i < speed; i++) update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+setupDay();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
